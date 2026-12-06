@@ -47,7 +47,8 @@ def now():
 
 class Session:
     __slots__ = ("sid", "code", "pc_secret", "join_token", "created", "ends_at",
-                 "cmd_seq", "commands", "res_seq", "results", "cond", "closed")
+                 "cmd_seq", "commands", "res_seq", "results", "cond", "closed",
+                 "last_poll_at")
 
     def __init__(self, sid, code, pc_secret, ttl_min):
         self.sid = sid
@@ -62,6 +63,7 @@ class Session:
         self.results = deque()
         self.cond = threading.Condition()
         self.closed = False
+        self.last_poll_at = self.created
 
     def expired(self):
         return self.closed or now() > self.ends_at
@@ -116,7 +118,7 @@ def sweeper():
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "inipc-relay/0.1"
+    server_version = "inipc-relay/0.2"
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):  # quiet: no request bodies in logs
@@ -218,6 +220,9 @@ class Handler(BaseHTTPRequestHandler):
             since = 0
         deadline = now() + POLL_WAIT_S
         with s.cond:
+            s.last_poll_at = now()
+            while s.commands and s.commands[0]["seq"] <= since:
+                s.commands.popleft()
             while True:
                 cmds = [c for c in s.commands if c["seq"] > since]
                 if cmds or s.expired() or now() >= deadline:
@@ -356,14 +361,19 @@ class Handler(BaseHTTPRequestHandler):
             since = 0
         deadline = now() + POLL_WAIT_S
         with s.cond:
+            while s.results and s.results[0]["seq"] <= since:
+                s.results.popleft()
             while True:
                 res = [r for r in s.results if r["seq"] > since]
                 if res or s.expired() or now() >= deadline:
                     break
                 s.cond.wait(timeout=max(0.1, deadline - now()))
         res = [r for r in s.results if r["seq"] > since]
+        age = now() - s.last_poll_at
         self._send(200, {"results": res, "session_expired": s.expired(),
-                         "session_ends_at": s.ends_at})
+                         "session_ends_at": s.ends_at,
+                         "pc_last_seen_at": s.last_poll_at,
+                         "pc_online": age < 35})
 
 
 def main():
