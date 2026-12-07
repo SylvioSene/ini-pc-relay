@@ -8,6 +8,7 @@ A politica do que pode executar e aplicada no PC, nunca aqui.
 
 Stdlib only. Bind 0.0.0.0:$PORT (Render) ou 127.0.0.1 em testes.
 """
+import hashlib
 import hmac
 import json
 import os
@@ -17,10 +18,12 @@ import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-MAX_TTL_MIN = 240
+MAX_TTL_MIN = 1200          # 20 h
+HARD_CAP_MIN = 1500         # teto absoluto desde a criacao (25 h)
+MAX_SESSIONS = 50
 POLL_WAIT_S = 25
 MAX_BODY = 256 * 1024
-MAX_QUEUE = 100
+MAX_QUEUE = 500
 MAX_RESULTS = 500
 MAX_KIND_LEN = 32
 MAX_PAYLOAD_BYTES = 96 * 1024
@@ -45,6 +48,23 @@ def now():
     return time.time()
 
 
+def derive_join_token(pc_secret):
+    """Token da Ini derivado do segredo do PC: o relay consegue refazer a
+    mesma sessao apos reinicio sem a Ini precisar entrar de novo."""
+    return hmac.new(pc_secret.encode("utf-8"), b"ini-join-v1",
+                    hashlib.sha256).hexdigest()[:40]
+
+
+_last_ms = [0]
+
+
+def next_res_seq(prev):
+    """Sequencia de resultados crescente mesmo apos reinicio do relay."""
+    v = max(prev + 1, int(now() * 1000))
+    _last_ms[0] = v
+    return v
+
+
 class Session:
     __slots__ = ("sid", "code", "pc_secret", "join_token", "created", "ends_at",
                  "cmd_seq", "commands", "res_seq", "results", "cond", "closed",
@@ -54,7 +74,7 @@ class Session:
         self.sid = sid
         self.code = code
         self.pc_secret = pc_secret
-        self.join_token = None
+        self.join_token = derive_join_token(pc_secret)
         self.created = now()
         self.ends_at = self.created + min(ttl_min, MAX_TTL_MIN) * 60
         self.cmd_seq = 0
@@ -118,7 +138,7 @@ def sweeper():
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "inipc-relay/0.2"
+    server_version = "inipc-relay/0.3"
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):  # quiet: no request bodies in logs
@@ -179,7 +199,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         route = self.path.split("?")[0]
         if route not in ("/api/session", "/api/join", "/api/poll", "/api/result",
-                         "/api/enqueue", "/api/state", "/api/extend", "/api/close"):
+                         "/api/enqueue", "/api/state", "/api/extend", "/api/close",
+                         "/api/resume"):
             self._send(404, {"error": "not_found"})
             return
         data = self._read_json()
@@ -197,6 +218,9 @@ class Handler(BaseHTTPRequestHandler):
             ttl = 30
         ttl = max(1, min(ttl, MAX_TTL_MIN))
         with lock:
+            if len(sessions) >= MAX_SESSIONS:
+                self._send(503, {"error": "busy"})
+                return
             while True:
                 code = "".join(secrets.choice("0123456789") for _ in range(6))
                 if code not in codes:
@@ -208,6 +232,50 @@ class Handler(BaseHTTPRequestHandler):
             codes[code] = sid
         self._send(200, {"session_id": sid, "pc_secret": pc_secret, "code": code,
                          "session_ends_at": s.ends_at})
+
+    def r_resume(self, data, ip):
+        """O PC refaz a mesma sessao se o relay reiniciou (memoria perdida).
+        Mantem sid, segredo, codigo e token da Ini; so vale para o proprio PC,
+        que e quem conhece o segredo. Nao estende alem do teto de 20h."""
+        sid = str(data.get("session_id", ""))
+        secret = str(data.get("pc_secret", ""))
+        code = str(data.get("code", ""))
+        try:
+            ends_at = float(data.get("ends_at", 0))
+            last_seq = int(data.get("last_cmd_seq", 0))
+        except (TypeError, ValueError):
+            self._send(400, {"error": "bad_resume"})
+            return
+        if not (16 <= len(sid) <= 64 and 16 <= len(secret) <= 128
+                and len(code) == 6 and code.isdigit()):
+            self._send(400, {"error": "bad_resume"})
+            return
+        t = now()
+        if ends_at <= t:
+            self._send(410, {"error": "expired"})
+            return
+        ends_at = min(ends_at, t + MAX_TTL_MIN * 60)
+        with lock:
+            cur = sessions.get(sid)
+            if cur and not cur.expired():
+                if not hmac.compare_digest(secret, cur.pc_secret):
+                    self._send(401, {"error": "invalid_session"})
+                    return
+                self._send(200, {"session_ends_at": cur.ends_at, "resumed": False})
+                return
+            if len(sessions) >= MAX_SESSIONS:
+                self._send(503, {"error": "busy"})
+                return
+            other = codes.get(code)
+            if other and other != sid:
+                self._send(409, {"error": "code_taken"})
+                return
+            s = Session(sid, code, secret, 1)
+            s.ends_at = ends_at
+            s.cmd_seq = max(0, last_seq)
+            sessions[sid] = s
+            codes[code] = sid
+        self._send(200, {"session_ends_at": ends_at, "resumed": True})
 
     def r_poll(self, data, ip):
         s = self._get_session(data)
@@ -249,7 +317,7 @@ class Handler(BaseHTTPRequestHandler):
                 if len(blob) > 200 * 1024:
                     r = {"command_id": r.get("command_id"), "status": "error",
                          "output": "resultado grande demais, truncado no relay"}
-                s.res_seq += 1
+                s.res_seq = next_res_seq(s.res_seq)
                 r = dict(r)
                 r["seq"] = s.res_seq
                 s.results.append(r)
@@ -270,8 +338,7 @@ class Handler(BaseHTTPRequestHandler):
             add = 15
         add = max(1, min(add, MAX_TTL_MIN))
         with lock:
-            s.ends_at = min(now() + add * 60, s.created + MAX_TTL_MIN * 60 * 24)
-            s.ends_at = min(s.ends_at, now() + MAX_TTL_MIN * 60)
+            s.ends_at = min(now() + add * 60, s.created + HARD_CAP_MIN * 60)
             ends = s.ends_at
         with s.cond:
             s.cond.notify_all()
@@ -304,8 +371,6 @@ class Handler(BaseHTTPRequestHandler):
             return
         join_ok(ip)
         with lock:
-            if not s.join_token:
-                s.join_token = secrets.token_urlsafe(24)
             token = s.join_token
         self._send(200, {"join_token": token, "session_id": s.sid,
                          "session_ends_at": s.ends_at})
